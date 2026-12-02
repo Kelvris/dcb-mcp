@@ -770,6 +770,12 @@ implementation lands us ~59–63. Each tool schema carries a one-line descriptio
 >   spy was never called; grants are made by replacing the cached role's bitfield, so
 >   the real permission arithmetic still runs. The registration canary is 25 tools and
 >   `manage_thread` is in the mutation-annotation set.
+> * **§12 done-when met**: live round-trip in a test channel against the real guild —
+>   `send_message` posted message `1577662140775538749` into channel
+>   `1421847216741417022`, `get_messages` returned that same id and content, a
+>   `dry_run` answered `would_perform` and posted nothing, an unknown channel id
+>   answered the structured `not_found`, and `delete_message` removed the message with
+>   the `warden:delete_message — …` audit header.
 
 ---
 
