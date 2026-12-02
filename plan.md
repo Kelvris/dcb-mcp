@@ -714,6 +714,63 @@ implementation lands us ~59–63. Each tool schema carries a one-line descriptio
 >   `ready:true` (3756 results), `list_archived` exercised on a real parent, and
 >   `get_member` returning §6's `target_protected` self-refusal live.
 
+> **Phase 7 implementation notes** (the write half — 17 → 25 registered tools;
+> `manage_thread` widened in place rather than a second tool added):
+>
+> * **Shipped**: `send_message`, `edit_message`, `delete_message`,
+>   `bulk_delete_messages`, `crosspost_message`, `manage_pins`, `manage_reactions`,
+>   `get_poll_results`, and `manage_thread`'s seven mutations (`create`, `edit`,
+>   `delete`, `join`, `leave`, `add_member`, `remove_member`). `get_poll_results` is a
+>   read (resolution layer, no §6 preflight) but completes §8.5's ten.
+> * **One `mutate()` pipeline** (`tools/context.ts`) is the whole ordering guarantee:
+>   §6 layers 1–3 → optional `refinePermissions` (returns the *complete* channel flag
+>   set, re-checked by a second `preflight`) → layer-4 `validate` → `dry_run` /
+>   `WARDEN_DRY_RUN` short-circuit (`would_perform: {tool, params, checks: "all
+>   passed"}`) → `execute`. A write therefore cannot leave the process before every
+>   check passed, and a dry run runs the same checks (including read-only probes) but
+>   never writes. `attempt()` maps throws onto the uniform failure; `readOk()` scrubs
+>   the success payload.
+> * **Ownership is a permission, so it is probed before the write**: `edit_message`,
+>   `delete_message` and `crosspost_message` fetch the message inside
+>   `refinePermissions` and demand `ManageMessages` only when it is somebody else's.
+>   The probe is a read — dry runs execute it and report the verdict a real call would.
+> * **Audit reasons are headers, not prose** (§4): `auditReason()` produces
+>   `warden:<tool> — <reason>` and it is sent as `X-Audit-Log-Reason` only where Discord
+>   both accepts the parameter and writes an audit entry — message delete, bulk delete,
+>   pin/unpin, and thread create/edit/delete. `send_message`, `edit_message`,
+>   crossposting, reactions, poll reads and thread-membership changes create no audit
+>   entry, so they send no header; `ThreadMemberManager.add/remove`'s `reason` parameter
+>   is deprecated in discord.js because Discord does not parse it.
+> * **Thread permissions are Discord's own rules**, decided in `refinePermissions`:
+>   `name`/`auto_archive_duration`/`invitable` need `ManageThreads` **or** the thread's
+>   creator (`thread.ownerId`); `locked`/`rate_limit_per_user` need `ManageThreads`
+>   with no creator exception; unarchiving a thread that ends up unlocked needs only
+>   `SendMessages` (channel resource, "JSON Params (Thread)"); any other `archived`
+>   change follows the creator rule. Creation keys on the parent kind: forum/media
+>   posts need `SendMessages` + a starter `message` (tags checked against
+>   `availableTags`), announcement channels need `from_message_id`, and text channels
+>   need `CreatePublicThreads`/`CreatePrivateThreads`. Joining or adding a member needs
+>   `SendMessagesInThreads` on a public thread (never `SendMessages`, which has no
+>   effect in threads) and `ManageThreads` on a private one; `leave` needs nothing;
+>   `remove_member` is `ManageThreads` or the thread's creator.
+> * **Deviations from §8.5/§8.4, deliberate and documented at the source**:
+>   * attachment `media_type` is **not** accepted: discord.js resolves a `Buffer` to
+>     raw bytes and `@discordjs/rest` sniffs the content type from them, so an
+>     agent-supplied MIME type would validate, echo and do nothing (`messages.ts`
+>     header).
+>   * §8.4 lists `rate_limit_per_user` and `slowmode` as if they were two fields; they
+>     are one Discord field. The schema exposes `rate_limit_per_user` and describes it
+>     as slowmode — accepting both spellings would be two names for one value.
+> * **Test shape**: `test/write-tools.test.ts` (73 cases) asserts the three promises
+>   above against real discord.js objects, at the narrowest seam (`channel.send`,
+>   `messages.fetch/pin/react`, `thread.edit/delete/join/leave`, `members.add/remove`,
+>   `rest.post/delete/get`). The fixture bot's bitfield deliberately lacks
+>   `ManageMessages`/`ManageThreads`/`Create*Threads`/`SendMessagesInThreads`, so every
+>   gated tool has an observable `missing_permission` *and* the test asserts the write
+>   spy was never called; grants are made by replacing the cached role's bitfield, so
+>   the real permission arithmetic still runs. The registration canary is 25 tools and
+>   `manage_thread` is in the mutation-annotation set.
+
 ---
 
 ## 9. Error model (single source of truth)
