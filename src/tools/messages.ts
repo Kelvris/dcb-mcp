@@ -92,6 +92,8 @@ import { compareSnowflakes } from "../shared/ids.js";
 import { fail } from "../shared/result.js";
 import type { ToolResult } from "../shared/result.js";
 import {
+  DRY_RUN_FIELD,
+  REASON_FIELD,
   attempt,
   auditReason,
   mutate,
@@ -715,21 +717,6 @@ const attachmentListSchema = z
   .max(MAX_ATTACHMENTS)
   .describe(
     `Files to attach (up to ${MAX_ATTACHMENTS}, ${LIMITS.attachmentBytes / (1024 * 1024)} MiB each).`,
-  );
-
-const REASON_FIELD = z
-  .string()
-  .min(1)
-  .max(512)
-  .describe(
-    "Why this is happening — recorded in the server's audit log after Warden's own `warden:<tool>` prefix.",
-  );
-
-const DRY_RUN_FIELD = z
-  .boolean()
-  .optional()
-  .describe(
-    "Run every check and return `would_perform` without touching Discord (or set WARDEN_DRY_RUN).",
   );
 
 // --- shared request fragments ---------------------------------------------

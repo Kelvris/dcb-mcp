@@ -158,10 +158,11 @@ describe("registerAll — the phase-4/5/6 registry", () => {
       }
     )._registeredTools;
     // The write half: `unwatch` (🔴*, a state change that never touches
-    // Discord) plus Phase 7's message mutations. `get_poll_results` and
-    // `manage_pins`/`manage_reactions`' `list`/`get_reaction_users` actions
-    // are reads *inside* a mutating tool — the annotation is per tool, so a
-    // tool that can write anywhere says so.
+    // Discord) plus Phase 7's message mutations and `manage_thread` — the
+    // latter is one tool holding three reads and seven writes, so the
+    // annotation stays per tool: a tool that can write anywhere says so.
+    // `get_poll_results` is a read inside the messages domain, and so are
+    // `manage_pins`' `list` and `manage_reactions`' `get_reaction_users`.
     const mutations = new Set([
       "unwatch",
       "send_message",
@@ -171,6 +172,7 @@ describe("registerAll — the phase-4/5/6 registry", () => {
       "crosspost_message",
       "manage_pins",
       "manage_reactions",
+      "manage_thread",
     ]);
     for (const name of registeredNames(server)) {
       const expected = !mutations.has(name);

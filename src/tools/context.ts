@@ -123,6 +123,37 @@ export function optionalCursor(
 }
 
 /**
+ * The `reason` every audit-logging mutation takes (plan §4).
+ *
+ * Shared rather than redeclared per tool because the *meaning* is one thing:
+ * the free text that rides along after Warden's `warden:<tool>` prefix in the
+ * guild's audit log. A second copy in another tool would be a second answer to
+ * "what does `reason` do", and the two would drift the first time one of them
+ * is reworded.
+ */
+export const REASON_FIELD = z
+  .string()
+  .min(1)
+  .max(512)
+  .describe(
+    "Why this is happening — recorded in the server's audit log after Warden's own `warden:<tool>` prefix.",
+  );
+
+/**
+ * The `dry_run` every mutating tool takes (plan §6).
+ *
+ * Lives here next to the id builders so "run the checks, then tell me what
+ * would happen" is spelled the same way in every tool's schema — an agent
+ * that has seen it once should not have to relearn it per tool.
+ */
+export const DRY_RUN_FIELD = z
+  .boolean()
+  .optional()
+  .describe(
+    "Run every check and return `would_perform` without touching Discord (or set WARDEN_DRY_RUN).",
+  );
+
+/**
  * Optional cursor argument restricted to the ISO8601 shape.
  *
  * {@link isCursor} admits snowflakes because message history and the audit
