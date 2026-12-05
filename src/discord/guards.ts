@@ -816,6 +816,25 @@ export function checkBulkDelete(
     });
   }
 
+  // Discord rejects the whole request with 400 if any id repeats, and a
+  // duplicate would otherwise silently delete the message once while the
+  // caller believes it was named twice — catch it before anything is sent.
+  const unique = new Set(ids);
+  if (unique.size !== ids.length) {
+    const seen = new Set<string>();
+    const duplicate = ids.find((id) => {
+      if (seen.has(id)) return true;
+      seen.add(id);
+      return false;
+    });
+    return fail({
+      error: "invalid_input",
+      message: `Bulk delete received a duplicate message id${duplicate ? ` ('${duplicate}')` : ""}.`,
+      remediation: "Pass each message id once — duplicates are rejected by Discord.",
+      details: { count: ids.length, unique: unique.size },
+    });
+  }
+
   let oldestId = ids[0] ?? "";
   let oldestAt = Number.POSITIVE_INFINITY;
   for (const id of ids) {

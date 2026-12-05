@@ -424,24 +424,35 @@ export async function mutate(
   ctx: ToolContext,
   spec: MutationSpec,
 ): Promise<ToolResult> {
-  let pass = preflight(ctx.discord, spec.request);
-  if (isWardenError(pass)) return pass;
+  // Every check runs inside `attempt()`, not only `execute`: a guard that
+  // throws (a resolver bug, a malformed hook, a future probe that reaches a
+  // library which throws) must still leave through the uniform failure
+  // contract, not as an SDK-level "the tool threw". `execute` is wrapped
+  // below for the same reason; keeping the two paths separate makes it
+  // obvious that no write is reachable from the check half.
+  const first = await attempt(() => preflight(ctx.discord, spec.request));
+  if (isWardenError(first)) return first;
+  let pass = first;
 
-  if (spec.refinePermissions) {
-    const refined = await spec.refinePermissions(pass);
+  const refine = spec.refinePermissions;
+  if (refine) {
+    const refined = await attempt(() => refine(pass));
     if (isWardenError(refined)) return refined;
     // Re-run rather than patch `pass.botChannelPermissions` by hand: the
     // second pass reuses guards.ts' own ordering (guild → channel flags →
     // hierarchy), so a refinement can never quietly skip a layer.
-    pass = preflight(ctx.discord, {
-      ...spec.request,
-      channelPermissions: refined,
-    });
-    if (isWardenError(pass)) return pass;
+    const second = await attempt(() =>
+      preflight(ctx.discord, {
+        ...spec.request,
+        channelPermissions: refined,
+      }),
+    );
+    if (isWardenError(second)) return second;
+    pass = second;
   }
 
-  const limitError = spec.validate?.() ?? null;
-  if (limitError) return limitError;
+  const limitError = await attempt(() => spec.validate?.() ?? null);
+  if (isWardenError(limitError)) return limitError;
 
   if (spec.dryRun === true || ctx.config.WARDEN_DRY_RUN) {
     return readOk(spec.performed, {

@@ -229,6 +229,7 @@ function addThread(
     ownerId?: string;
     archived?: boolean;
     locked?: boolean;
+    type?: ChannelType;
   },
 ): PublicThreadChannel<false> {
   const guild = guildOf(ctx);
@@ -237,7 +238,7 @@ function addThread(
     guild,
     {
       id: options.id,
-      type: ChannelType.PublicThread,
+      type: options.type ?? ChannelType.PublicThread,
       name: "test-thread",
       parent_id: GENERAL,
       owner_id: options.ownerId ?? OWNER_ID,
@@ -449,7 +450,7 @@ describe("edit_message", () => {
     expect(edit).toHaveBeenCalledWith(expect.objectContaining({ content: "edited" }));
   });
 
-  it("refuses somebody else's message without ManageMessages", async () => {
+  it("refuses somebody else's message flags without ManageMessages", async () => {
     const ctx = makeCtx();
     const general = generalOf(ctx);
     const message = makeMessage(ctx, { authorId: MEMBER_ID });
@@ -460,7 +461,7 @@ describe("edit_message", () => {
       await editMessage(ctx, {
         channel_id: GENERAL,
         message_id: MESSAGE_ID,
-        content: "edited",
+        suppress_embeds: true,
       }),
     );
     expect(error.error).toBe("missing_permission");
@@ -468,7 +469,7 @@ describe("edit_message", () => {
     expect(edit).not.toHaveBeenCalled();
   });
 
-  it("edits somebody else's message once ManageMessages is granted", async () => {
+  it("edits somebody else's message flags once ManageMessages is granted", async () => {
     const ctx = makeCtx();
     grantBot(ctx, PermissionFlagsBits.ManageMessages);
     const general = generalOf(ctx);
@@ -479,13 +480,13 @@ describe("edit_message", () => {
     const result = await editMessage(ctx, {
       channel_id: GENERAL,
       message_id: MESSAGE_ID,
-      content: "edited",
+      suppress_embeds: true,
     });
     expectPerformed(result, "message.edit");
     expect(edit).toHaveBeenCalled();
   });
 
-  it("dry_run still runs the ownership probe but never edits", async () => {
+  it("dry_run still runs the ownership probe but never edits flags", async () => {
     const ctx = makeCtx();
     grantBot(ctx, PermissionFlagsBits.ManageMessages);
     const general = generalOf(ctx);
@@ -496,7 +497,7 @@ describe("edit_message", () => {
     const result = await editMessage(ctx, {
       channel_id: GENERAL,
       message_id: MESSAGE_ID,
-      content: "edited",
+      suppress_embeds: true,
       dry_run: true,
     });
     expect(wouldPerform(result).tool).toBe("edit_message");
@@ -586,6 +587,9 @@ describe("delete_message", () => {
       recipients: [],
     });
     vi.spyOn(ctx.discord.client.channels, "fetch").mockResolvedValue(dm);
+    // The message must be Warden's own to pass the ownership probe
+    const message = makeMessage(ctx, { authorId: BOT_ID });
+    stubFetch(dm.messages, message);
     const rest = vi
       .spyOn(ctx.discord.client.rest, "delete")
       .mockResolvedValue(undefined);
@@ -697,6 +701,8 @@ describe("crosspost_message", () => {
     const ctx = makeCtx();
     const news = addNewsChannel(ctx);
     const message = makeMessage(ctx, { channelId: NEWS, authorId: BOT_ID });
+    // The constructed message doesn't properly compute crosspostable — force it
+    vi.spyOn(message, "crosspostable", "get").mockReturnValue(true);
     stubFetch(news.messages, message);
     const crosspost = vi.spyOn(message, "crosspost").mockResolvedValue(message);
 
@@ -712,6 +718,7 @@ describe("crosspost_message", () => {
     const ctx = makeCtx();
     const news = addNewsChannel(ctx);
     const message = makeMessage(ctx, { channelId: NEWS, authorId: MEMBER_ID });
+    vi.spyOn(message, "crosspostable", "get").mockReturnValue(true);
     stubFetch(news.messages, message);
     const crosspost = vi.spyOn(message, "crosspost");
 
@@ -727,6 +734,7 @@ describe("crosspost_message", () => {
     const ctx = makeCtx();
     const news = addNewsChannel(ctx);
     const message = makeMessage(ctx, { channelId: NEWS, authorId: BOT_ID });
+    vi.spyOn(message, "crosspostable", "get").mockReturnValue(true);
     stubFetch(news.messages, message);
     const crosspost = vi.spyOn(message, "crosspost");
 
@@ -758,6 +766,29 @@ describe("manage_pins", () => {
       items,
       hasMore,
     } as unknown as FetchPinnedMessagesResponse<true>);
+  }
+
+  /** Like `stubPins`, but returns an empty page once `unpin` removes pins. */
+  function stubDrainingPins(ctx: ToolContext, count = 2) {
+    const general = generalOf(ctx);
+    let remaining = count;
+    const items = Array.from({ length: count }, (_, index) => ({
+      pinnedAt: new Date(`2026-01-0${index + 1}T00:00:00.000Z`),
+      message: makeMessage(ctx, {
+        id: `50000000000000002${index}`,
+        content: `pin ${index}`,
+      }),
+    }));
+    vi.spyOn(general.messages, "fetchPins").mockImplementation(async () => {
+      return {
+        items: items.slice(0, remaining),
+        hasMore: false,
+      } as unknown as FetchPinnedMessagesResponse<true>;
+    });
+    // Each unpin acknowledges by dropping one pin from the next page.
+    vi.spyOn(general.messages, "unpin").mockImplementation(async () => {
+      remaining = Math.max(0, remaining - 1);
+    });
   }
 
   it("lists pins without needing ManageMessages", async () => {
@@ -808,9 +839,9 @@ describe("manage_pins", () => {
     expect(pin).not.toHaveBeenCalled();
   });
 
-  it("pins with the audit reason header once ManageMessages is granted", async () => {
+  it("pins with the audit reason header once PinMessages is granted", async () => {
     const ctx = makeCtx();
-    grantBot(ctx, PermissionFlagsBits.ManageMessages);
+    grantBot(ctx, PermissionFlagsBits.PinMessages | PermissionFlagsBits.ReadMessageHistory);
     const pin = vi
       .spyOn(generalOf(ctx).messages, "pin")
       .mockResolvedValue(undefined);
@@ -830,11 +861,9 @@ describe("manage_pins", () => {
 
   it("unpins every pin, one call each, with the reason", async () => {
     const ctx = makeCtx();
-    grantBot(ctx, PermissionFlagsBits.ManageMessages);
-    stubPins(ctx);
-    const unpin = vi
-      .spyOn(generalOf(ctx).messages, "unpin")
-      .mockResolvedValue(undefined);
+    grantBot(ctx, PermissionFlagsBits.PinMessages | PermissionFlagsBits.ReadMessageHistory);
+    stubDrainingPins(ctx);
+    const unpin = vi.spyOn(generalOf(ctx).messages, "unpin");
 
     const result = await managePins(ctx, {
       action: "unpin_all",
@@ -852,7 +881,7 @@ describe("manage_pins", () => {
 
   it("dry_run reports would_perform and never pins", async () => {
     const ctx = makeCtx();
-    grantBot(ctx, PermissionFlagsBits.ManageMessages);
+    grantBot(ctx, PermissionFlagsBits.PinMessages | PermissionFlagsBits.ReadMessageHistory);
     const pin = vi.spyOn(generalOf(ctx).messages, "pin");
 
     const result = await managePins(ctx, {
@@ -1388,7 +1417,7 @@ describe("manage_thread mutations", () => {
 
   it("lets the thread's creator rename it without ManageThreads", async () => {
     const ctx = makeCtx();
-    const thread = addThread(ctx, { id: BOT_THREAD, ownerId: BOT_ID });
+    const thread = addThread(ctx, { id: BOT_THREAD, ownerId: BOT_ID, type: ChannelType.GuildPrivateThread });
     const edit = vi.spyOn(thread, "edit").mockResolvedValue(thread);
 
     const result = await manageThread(ctx, {
@@ -1617,7 +1646,7 @@ describe("manage_thread mutations", () => {
 
   it("lets the thread's creator remove a member without ManageThreads", async () => {
     const ctx = makeCtx();
-    const thread = addThread(ctx, { id: BOT_THREAD, ownerId: BOT_ID });
+    const thread = addThread(ctx, { id: BOT_THREAD, ownerId: BOT_ID, type: ChannelType.GuildPrivateThread });
     const remove = vi
       .spyOn(thread.members, "remove")
       .mockResolvedValue(MEMBER_ID);

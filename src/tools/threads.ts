@@ -762,7 +762,15 @@ async function createThread(
           });
         }
         const created = await attempt(() =>
-          parent.threads.create({ ...common, message: { content: message } }),
+          parent.threads.create({
+            ...common,
+            message: { content: message },
+            // Discord treats a post's tags as part of the starter message,
+            // and discord.js only forwards `appliedTags` when it is set —
+            // dropping it here would silently create an untagged post that
+            // still passed `checkAppliedTags`.
+            appliedTags: args.applied_tags ?? [],
+          }),
         );
         if (isWardenError(created)) return fail(created);
         return readOk("thread.create", { thread: serializeChannel(created) });
@@ -1002,16 +1010,18 @@ async function deleteThread(
  * `manage_thread join` / `leave` — the two membership actions that name no
  * member.
  *
- * * `leave` needs nothing: leaving is always allowed, and gating it on a
- *   permission would refuse the one cleanup that should never be blocked.
+ * * `leave` needs nothing: leaving is always allowed. An archived-thread gate
+ *   is added because Discord's leave endpoint returns an error when the
+ *   thread is archived (the official docs require the thread to be active for
+ *   membership changes).
  * * `join` on a private thread needs `ManageThreads` (a private thread is
  *   invite-or-moderator, and this tool has no invite to offer); on a public
  *   one it needs `SendMessagesInThreads`, the flag threads.mdx names for
  *   taking part — `SendMessages` "has no effect in threads".
  *
  * `join` also requires an *active* thread: threads.mdx says users "cannot …
- * join archived threads". `leave` deliberately has no such gate — leaving an
- * archived thread is the one membership change that must stay possible.
+ * join archived threads". `leave` is gated the same way — Discord rejects a
+ * leave on an archived thread.
  *
  * Split from {@link changeOtherMember} because the two guard different
  * arguments: `user_id` is required there and meaningless here, and an
@@ -1041,10 +1051,10 @@ async function changeOwnThread(
     refinePermissions: async (pass) => {
       const thread = asThread(pass.channel, threadId, action);
       if (isWardenError(thread)) return thread;
-      if (action === "join" && thread.archived) {
+      if (thread.archived) {
         return fail({
           error: "invalid_input",
-          message: `Thread ${threadId} is archived, and Discord does not let members join one.`,
+          message: `Thread ${threadId} is archived, and Discord does not let members ${action === "join" ? "join" : "leave"} one.`,
           remediation:
             "Unarchive it first — manage_thread with action 'edit', thread_id and archived: false — then retry.",
           details: { thread_id: threadId },
@@ -1083,10 +1093,10 @@ async function changeOwnThread(
  *   thread, `SendMessagesInThreads` for a public one, and an active thread
  *   (threads.mdx: users "cannot … join archived threads" — adding somebody
  *   else is the same membership change).
- * * `remove_member` needs `ManageThreads` unless Warden created the thread,
- *   mirroring the creator exception Discord documents for the thread's other
- *   edits. It has no archived gate: the docs state no restriction there, and
- *   Warden does not invent one.
+ * * `remove_member` needs `ManageThreads` unless Warden created the **private**
+ *   thread (the creator exception Discord documents applies to private threads
+ *   only). It also requires an active thread: Discord rejects a removal from
+ *   an archived thread.
  *
  * `user_id` is guarded unconditionally at the top — before the preflight, so
  * a dry run reports a missing one too — and hoisted into a `const`, which is
@@ -1140,7 +1150,21 @@ async function changeOtherMember(
           ? [PermissionFlagsBits.ManageThreads]
           : [PermissionFlagsBits.SendMessagesInThreads];
       }
-      return isThreadCreator(ctx, thread)
+      // remove_member
+      if (thread.archived) {
+        return fail({
+          error: "invalid_input",
+          message: `Thread ${threadId} is archived, and Discord does not let members be removed from one.`,
+          remediation:
+            "Unarchive it first — manage_thread with action 'edit', thread_id and archived: false — then retry.",
+          details: { thread_id: threadId },
+        });
+      }
+      // Creator exception applies only to private threads (Discord's documented
+      // "thread owner" rule — the creator of a public thread cannot remove
+      // members without ManageThreads).
+      return thread.type === ChannelType.GuildPrivateThread &&
+        isThreadCreator(ctx, thread)
         ? []
         : [PermissionFlagsBits.ManageThreads];
     },

@@ -65,6 +65,7 @@ import type {
 } from "discord.js";
 import {
   ChannelType,
+  MessageFlags,
   MessageFlagsBitField,
   PermissionFlagsBits,
   Routes,
@@ -865,6 +866,13 @@ export async function sendMessage(
         permissions.push(PermissionFlagsBits.AttachFiles);
       }
       if (args.tts) permissions.push(PermissionFlagsBits.SendTTSMessages);
+      // Polls and replies are their own permissions, not implied by Send
+      // Messages: Discord checks SendPolls when a poll rides along, and
+      // Read Message History when a reply has to resolve its reference.
+      if (args.poll) permissions.push(PermissionFlagsBits.SendPolls);
+      if (args.reply_to) {
+        permissions.push(PermissionFlagsBits.ReadMessageHistory);
+      }
       return permissions;
     },
     params: {
@@ -926,24 +934,26 @@ export async function editMessage(
     content?: string;
     embeds?: EmbedInput[];
     attachments?: string[];
-    flags?: ("suppress_embeds")[];
+    suppress_embeds?: boolean;
+    allowed_mentions?: AllowedMentionsInput;
     close_poll?: boolean;
     dry_run?: boolean;
   },
 ): Promise<ToolResult> {
-  const hasEdits = Boolean(
-    args.content?.trim() ||
-      args.embeds?.length ||
-      args.attachments !== undefined ||
-      args.flags?.length ||
-      args.close_poll,
-  );
-  if (!hasEdits) {
+  // `content: ""` is a real edit (it clears the text), so presence — not
+  // truthiness — decides whether this field was passed. `embeds: []` and
+  // `attachments: []` likewise mean "remove them all".
+  const hasBodyEdits =
+    args.content !== undefined ||
+    args.embeds !== undefined ||
+    args.attachments !== undefined ||
+    args.suppress_embeds !== undefined;
+  if (!hasBodyEdits && !args.close_poll) {
     return fail({
       error: "invalid_input",
       message: "edit_message needs something to change.",
       remediation:
-        "Pass at least one of content, embeds, attachments (the ids to keep), flags or close_poll.",
+        "Pass at least one of content, embeds, attachments (the ids to keep), suppress_embeds or close_poll.",
       details: { message_id: args.message_id },
     });
   }
@@ -970,7 +980,69 @@ export async function editMessage(
       );
       if (isWardenError(message)) return fail(message);
       target.current = message;
-      if (args.close_poll && message.poll === null) {
+
+      const own = isOwnMessage(ctx, message);
+      // Discord splits this endpoint by author: the original author may edit
+      // content, embeds, flags and components; anyone else may edit *flags*
+      // and only with ManageMessages. A content edit on somebody else's
+      // message would therefore always 400, so it is refused here with the
+      // rule that actually applies.
+      const hasContentEdits =
+        args.content !== undefined ||
+        args.embeds !== undefined ||
+        args.attachments !== undefined;
+      if (!own) {
+        if (args.close_poll) {
+          return fail({
+            error: "invalid_input",
+            message: `Message ${args.message_id} was not sent by Warden, and Discord only lets a poll's author end it.`,
+            remediation:
+              "Ask the author to close it, or wait for the poll to expire.",
+            details: { message_id: args.message_id },
+          });
+        }
+        if (hasContentEdits) {
+          return fail({
+            error: "invalid_input",
+            message: `Message ${args.message_id} was not sent by Warden — Discord only lets other users edit its flags, not its body.`,
+            remediation:
+              "Pass suppress_embeds to toggle embed previews; content, embeds and attachments can only be changed by the author.",
+            details: { message_id: args.message_id },
+          });
+        }
+        return [PermissionFlagsBits.ManageMessages];
+      }
+
+      if (message.poll !== null) {
+        // "After creation, the poll message cannot be edited" (poll resource
+        // docs) — closing is the one mutation it accepts, and combining the
+        // two would let the edit land before the close fails.
+        if (hasBodyEdits) {
+          return fail({
+            error: "invalid_input",
+            message: `Message ${args.message_id} carries a poll, and Discord does not allow editing a poll message.`,
+            remediation:
+              "Pass only close_poll to end it early; send a new message for any other change.",
+            details: { message_id: args.message_id },
+          });
+        }
+        if (args.close_poll) {
+          const poll = message.poll;
+          const ended =
+            poll.resultsFinalized ||
+            (poll.expiresTimestamp !== null &&
+              poll.expiresTimestamp <= Date.now());
+          if (ended) {
+            return fail({
+              error: "invalid_input",
+              message: `The poll on message ${args.message_id} has already ended.`,
+              remediation:
+                "Read the message to see the final results; only a running poll can be closed.",
+              details: { message_id: args.message_id },
+            });
+          }
+        }
+      } else if (args.close_poll) {
         return fail({
           error: "invalid_input",
           message: `Message ${args.message_id} has no poll to close.`,
@@ -978,9 +1050,7 @@ export async function editMessage(
           details: { message_id: args.message_id },
         });
       }
-      return isOwnMessage(ctx, message)
-        ? []
-        : [PermissionFlagsBits.ManageMessages];
+      return [];
     },
     params: {
       channel_id: args.channel_id,
@@ -988,7 +1058,7 @@ export async function editMessage(
       content: args.content ?? null,
       embeds: args.embeds?.length ?? 0,
       attachments: args.attachments ?? null,
-      flags: args.flags ?? [],
+      suppress_embeds: args.suppress_embeds ?? null,
       close_poll: args.close_poll ?? false,
     },
     dryRun: args.dry_run,
@@ -999,29 +1069,27 @@ export async function editMessage(
       if (isWardenError(target0)) return target0;
 
       let updated: Message = target0;
-      const hasBodyEdits = Boolean(
-        (args.content !== undefined && args.content.trim().length > 0) ||
-          args.embeds?.length ||
-          args.attachments !== undefined ||
-          args.flags?.length,
-      );
       if (hasBodyEdits) {
         const payload: MessageEditOptions = {
-          ...(args.content !== undefined && args.content.trim().length > 0
-            ? { content: args.content }
+          // Presence, not truthiness: `content: ""` is how an agent clears
+          // the text, and Discord accepts an empty string for exactly that.
+          ...(args.content !== undefined ? { content: args.content } : {}),
+          ...(args.embeds !== undefined
+            ? { embeds: args.embeds.map(toApiEmbed) }
             : {}),
-          ...(args.embeds?.length ? { embeds: args.embeds.map(toApiEmbed) } : {}),
           ...(args.attachments !== undefined
             ? { attachments: args.attachments.map((id) => ({ id })) }
             : {}),
-          ...(args.flags?.length
+          ...(args.allowed_mentions
+            ? { allowedMentions: toMentionOptions(args.allowed_mentions) }
+            : {}),
+          ...(args.suppress_embeds !== undefined
             ? {
-                // `MessageEditOptions.flags` accepts the editable names only
-                // (SuppressEmbeds / IsComponentsV2), not a general bitfield —
-                // so the wire names are mapped, not wrapped.
-                flags: args.flags.map((flag) =>
-                  flag === "suppress_embeds" ? "SuppressEmbeds" : flag,
-                ),
+                // `MessageEditOptions.flags` takes the editable wire name,
+                // not a general bitfield. An empty array sends flags: 0,
+                // which is how SuppressEmbeds is *unset* — the boolean is
+                // the whole point of accepting this as a toggle.
+                flags: args.suppress_embeds ? ["SuppressEmbeds" as const] : [],
               }
             : {}),
         };
@@ -1060,9 +1128,7 @@ export async function deleteMessage(
     dry_run?: boolean;
   },
 ): Promise<ToolResult> {
-  // The guild path is resolved first so the common case keeps plan §6's
-  // ordering intact (preflight before any Discord call). Only a channel the
-  // configured guild does not own falls through to the DM probe below.
+  const isExplicitGuild = args.guild_id !== undefined;
   const guild = resolveGuild(
     ctx.discord,
     args.guild_id ?? ctx.config.WARDEN_GUILD_ID,
@@ -1122,9 +1188,13 @@ export async function deleteMessage(
           });
         },
       });
+    } else if (isExplicitGuild) {
+      return fail(channel);
     }
   } else if (guild.error === "not_ready") {
     return guild;
+  } else if (isExplicitGuild) {
+    return fail(guild);
   }
 
   return deleteDirectMessage(ctx, args);
@@ -1136,8 +1206,9 @@ export async function deleteMessage(
  * A DM channel id belongs to no guild, so it cannot go through `preflight`
  * — whose first act is resolving one. Layer 1 (connection) still runs here,
  * and layers 2–3 have nothing to check: a DM has no permissions to be
- * missing and no role hierarchy to sit in. Everything else — the uniform
- * envelope, `dry_run`, `attempt()` — is unchanged.
+ * missing and no role hierarchy to sit in. Everything else — fetching target,
+ * ownership probe, `dry_run`, `attempt()` — is unchanged.
+ * DMs do not support audit log headers, so no audit reason is included.
  */
 async function deleteDirectMessage(
   ctx: ToolContext,
@@ -1157,6 +1228,19 @@ async function deleteDirectMessage(
       remediation:
         "For a server channel pass guild_id (or set WARDEN_GUILD_ID); DMs need no guild, only the DM channel id.",
       details: { channel_id: args.channel_id },
+    });
+  }
+
+  const message = await attempt(() => channel.messages.fetch(args.message_id));
+  if (isWardenError(message)) return fail(message);
+
+  const botUserId = ctx.discord.client.user?.id;
+  if (message.author.id !== botUserId) {
+    return fail({
+      error: "missing_permission",
+      message: `Cannot delete message ${args.message_id} in DM: bots can only delete their own messages in direct message channels.`,
+      remediation: "Only delete messages sent by Warden in direct message channels.",
+      details: { channel_id: args.channel_id, message_id: args.message_id },
     });
   }
 
@@ -1205,9 +1289,12 @@ export async function bulkDeleteMessages(
       targetRole: null,
       action: "bulk-delete messages in",
     },
+    // Trimmed once here rather than at each use: whitespace around an id is
+    // not a different id, and Discord rejects a request whose ids are not
+    // well-formed snowflakes.
     params: {
       channel_id: args.channel_id,
-      message_ids: args.message_ids,
+      message_ids: args.message_ids.map((id) => id.trim()),
       count: args.message_ids.length,
       reason: args.reason ?? null,
     },
@@ -1223,7 +1310,7 @@ export async function bulkDeleteMessages(
       // the bot acting on its own.
       const deleted = await attempt(() =>
         ctx.discord.client.rest.post(Routes.channelBulkDelete(args.channel_id), {
-          body: { messages: args.message_ids },
+          body: { messages: args.message_ids.map((id) => id.trim()) },
           reason,
         }),
       );
@@ -1231,7 +1318,7 @@ export async function bulkDeleteMessages(
       return readOk("message.bulk_delete", {
         channel_id: args.channel_id,
         deleted: args.message_ids.length,
-        message_ids: args.message_ids,
+        message_ids: args.message_ids.map((id) => id.trim()),
       });
     },
   });
@@ -1281,6 +1368,26 @@ export async function crosspostMessage(
       );
       if (isWardenError(message)) return fail(message);
       target.current = message;
+      // The channel being an announcement channel is necessary but not
+      // sufficient: Discord will only publish a *normal* message that is
+      // not already crossposted, not a poll, and not a forward. `crosspostable`
+      // checks all of those *and* the permission, so a message that fails any
+      // rule reads as a refusal here rather than as a 400 after the dry run
+      // has claimed it would work.
+      if (!message.crosspostable) {
+        return fail({
+          error: "invalid_input",
+          message: `Message ${args.message_id} cannot be crossposted.`,
+          remediation:
+            "Only a normal (type Default) message that is not already crossposted, has no poll, and is not a forward can be published.",
+          details: {
+            message_id: args.message_id,
+            alreadyCrossposted: message.flags.has(MessageFlags.Crossposted),
+            message_type: message.type,
+            has_poll: message.poll !== null,
+          },
+        });
+      }
       const permissions: PermissionResolvable[] = [
         PermissionFlagsBits.SendMessages,
       ];
@@ -1346,10 +1453,11 @@ export async function managePins(
 
     const fetched = await attempt(() => text.messages.fetchPins());
     if (isWardenError(fetched)) return fail(fetched);
-    // Discord's pin list has no cursor: one page, newest pin first. `limit`
-    // trims that page rather than paging it — the note below says why there
-    // is no "next page" to ask for.
-    const page = fetched.items.slice(0, args.limit ?? fetched.items.length);
+    // Discord's pin list has no cursor and one page holds at most 50 pins;
+    // `limit` trims that page rather than paging it. `hasMore` says a second
+    // page exists, but there is no `before` the caller can pass through this
+    // tool, so the note points at unpinning instead of inventing a cursor.
+    const page = fetched.items.slice(0, Math.min(args.limit ?? 50, 50));
     const pins = page.map((item) => ({
       pinnedAt: item.pinnedAt.toISOString(),
       message: serializeMessage(item.message),
@@ -1370,7 +1478,10 @@ export async function managePins(
       tool: "manage_pins",
       guildId: args.guild_id ?? ctx.config.WARDEN_GUILD_ID,
       channelId: args.channel_id,
-      channelPermissions: [PermissionFlagsBits.ManageMessages],
+      channelPermissions: [
+        PermissionFlagsBits.PinMessages,
+        PermissionFlagsBits.ReadMessageHistory,
+      ],
       targetMember: null,
       targetRole: null,
       action: `${args.action} a pin in`,
@@ -1401,26 +1512,82 @@ export async function managePins(
         });
       }
 
-      // Discord has no bulk-unpin route, so `unpin_all` is what its name
-      // says: read the pin list, unpin each one, report the count. Any
-      // single failure aborts with the id that failed, so the agent knows
-      // what is left rather than assuming the channel is clear.
-      const fetched = await attempt(() => channel.messages.fetchPins());
-      if (isWardenError(fetched)) return fail(fetched);
-      const ids = fetched.items.map((item) => item.message.id);
-      for (const id of ids) {
-        const changed = await attempt(() => channel.messages.unpin(id, reason));
-        if (isWardenError(changed)) {
+      // Discord has no bulk-unpin route and serves pins 50 at a time (250
+      // per channel), so a single fetch is not "all". Drain instead: unpin
+      // the page, refetch, repeat until the channel reports no pins left.
+      // A failed unpin reports how many this call cleared and how many of
+      // the current page remain, rather than claiming the channel is clear.
+      const unpinnedIds: string[] = [];
+      const seen = new Set<string>();
+      // Discord's per-channel cap is 250; a further page beyond that means
+      // the server disagrees with its own limit, and looping would not help.
+      const maxUnpins = 250;
+      while (true) {
+        const fetched = await attempt(() => channel.messages.fetchPins());
+        if (isWardenError(fetched)) {
           return fail({
-            ...changed,
-            details: { ...(changed.details ?? {}), unpinned: ids.length - ids.indexOf(id) - 1, remaining: ids.length - ids.indexOf(id) },
+            ...fetched,
+            details: {
+              ...(fetched.details ?? {}),
+              unpinned: unpinnedIds.length,
+              remaining: null,
+            },
           });
+        }
+        const page = fetched.items.map((item) => item.message.id);
+        if (page.length === 0) break;
+
+        // An unpin that Discord acknowledged but did not apply would make
+        // the refetch serve the same page forever. Stop and say so instead
+        // of spinning; the count tells the agent what did clear.
+        if (page.every((id) => seen.has(id))) {
+          return fail({
+            error: "discord_api",
+            message: `Discord still lists ${page.length} pin(s) in ${args.channel_id} after unpinning them.`,
+            remediation:
+              "Retry once — if the pins persist, unpin them from the Discord client.",
+            details: {
+              unpinned: unpinnedIds.length,
+              remaining: page.length,
+            },
+          });
+        }
+        if (unpinnedIds.length + page.length > maxUnpins) {
+          return fail({
+            error: "invalid_input",
+            message: `Channel ${args.channel_id} lists more than Discord's ${maxUnpins}-pin limit.`,
+            remediation:
+              "Unpin the channel's pins from the Discord client, then retry.",
+            details: {
+              unpinned: unpinnedIds.length,
+              remaining: page.length,
+            },
+          });
+        }
+
+        for (let index = 0; index < page.length; index += 1) {
+          const id = page[index] as string;
+          const changed = await attempt(() =>
+            channel.messages.unpin(id, reason),
+          );
+          if (isWardenError(changed)) {
+            return fail({
+              ...changed,
+              details: {
+                ...(changed.details ?? {}),
+                unpinned: unpinnedIds.length,
+                remaining: page.length - index,
+              },
+            });
+          }
+          unpinnedIds.push(id);
+          seen.add(id);
         }
       }
       return readOk("pin.unpin_all", {
         channel_id: args.channel_id,
-        unpinned: ids.length,
-        message_ids: ids,
+        unpinned: unpinnedIds.length,
+        message_ids: unpinnedIds,
       });
     },
   });
@@ -1453,6 +1620,13 @@ export async function manageReactions(
         "Pass emoji (unicode 👍 or a custom `<a:name:id>`); only 'remove_all' acts on every emoji at once.",
       details: { action: args.action },
     });
+  }
+  // The emoji must resolve to a route Discord can hit — the same check the
+  // read path runs — because a bare snowflake "names no emoji" and would
+  // otherwise only be caught by a 404 mid-mutation.
+  if (needsEmoji) {
+    const identifier = toEmojiRoute(args.emoji as string);
+    if (isWardenError(identifier)) return identifier;
   }
 
   // Reads need no §6 preflight — only the resolution layer.
@@ -1520,9 +1694,15 @@ export async function manageReactions(
       tool: "manage_reactions",
       guildId: args.guild_id ?? ctx.config.WARDEN_GUILD_ID,
       channelId: args.channel_id,
+      // AddReactions gates reacting, but the reaction endpoints also read
+      // the message's reaction list, which is Read Message History — so an
+      // add that passes only the first would 403 on the route itself.
       channelPermissions:
         args.action === "add"
-          ? [PermissionFlagsBits.AddReactions]
+          ? [
+              PermissionFlagsBits.AddReactions,
+              PermissionFlagsBits.ReadMessageHistory,
+            ]
           : removingOther || args.action === "remove_all" || args.action === "remove_emoji"
             ? [PermissionFlagsBits.ManageMessages]
             : [],
@@ -1884,7 +2064,7 @@ export function registerMessageTools(server: McpServer, ctx: ToolContext): void 
     {
       title: "Edit message",
       description:
-        "Edit a message Warden sent (or any message, with Manage Messages): replace content, replace embeds, set which attachment ids to keep, toggle suppress_embeds, and/or close an attached poll. Each field you pass replaces that part; fields you omit are left alone. Editing someone else's message needs Manage Messages; your own needs none. dry_run returns would_perform without writing.",
+        "Edit a message Warden sent (or, for someone else's, only toggle its embed preview with Manage Messages): replace content, replace embeds, set which attachment ids to keep, toggle suppress_embeds, and/or close an attached poll. Each field you pass replaces that part; fields you omit are left alone. A poll message can only be closed, never edited. dry_run returns would_perform without writing.",
       inputSchema: z.object({
         guild_id: optionalId(
           "Guild the message is in (default: WARDEN_GUILD_ID, the one-server setup).",
@@ -1908,10 +2088,17 @@ export function registerMessageTools(server: McpServer, ctx: ToolContext): void 
           .describe(
             "Attachment ids to keep — passing this removes every attachment not listed (empty array strips them all).",
           ),
-        flags: z
-          .array(z.enum(["suppress_embeds"]))
+        suppress_embeds: z
+          .boolean()
           .optional()
-          .describe("Message flags to set. `suppress_embeds` hides embed previews."),
+          .describe(
+            "true hides link/embed previews, false restores them — a toggle, not a one-way flag.",
+          ),
+        allowed_mentions: allowedMentionsSchema
+          .optional()
+          .describe(
+            "Whom the edited content may ping; without it Discord re-parses the new text with default allowances.",
+          ),
         close_poll: z
           .boolean()
           .optional()
@@ -2007,7 +2194,7 @@ export function registerMessageTools(server: McpServer, ctx: ToolContext): void 
     {
       title: "Manage pins",
       description:
-        "Pin, unpin, unpin everything, or list pins in one channel. pin/unpin need Manage Messages and record `warden:manage_pins` plus your reason in the audit log; `list` is a read (no preflight) and returns each pin with when it was pinned. `unpin_all` walks the pin list since Discord has no bulk route, and reports how far it got if one fails. dry_run applies to the mutating actions.",
+        "Pin, unpin, unpin everything, or list pins in one channel. pin/unpin need Pin Messages and Read Message History and record `warden:manage_pins` plus your reason in the audit log; `list` is a read (no preflight) and returns each pin with when it was pinned. `unpin_all` drains the pin list page by page since Discord has no bulk route, and reports how far it got if one fails. dry_run applies to the mutating actions.",
       inputSchema: z.object({
         action: z
           .enum(["pin", "unpin", "unpin_all", "list"])
@@ -2023,9 +2210,9 @@ export function registerMessageTools(server: McpServer, ctx: ToolContext): void 
           .number()
           .int()
           .min(1)
-          .max(100)
+          .max(50)
           .optional()
-          .describe("For 'list': maximum pins to return (1-100)."),
+          .describe("For 'list': maximum pins to return (1-50 — Discord's page size)."),
         reason: REASON_FIELD.optional(),
         dry_run: DRY_RUN_FIELD,
       }),

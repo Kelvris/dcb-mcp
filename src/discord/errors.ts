@@ -598,6 +598,23 @@ export function toWardenError(error: unknown): WardenError {
     };
   }
 
+  // discord.js refuses client-side once the expiry has passed, and the API
+  // would answer the same way: this is a state problem the agent can read,
+  // not a Warden bug.
+  if (
+    error instanceof Error &&
+    ((error as { code?: unknown }).code === "PollAlreadyExpired" ||
+      error.name.endsWith("[PollAlreadyExpired]"))
+  ) {
+    return {
+      ok: false,
+      error: "invalid_input",
+      message: "That poll has already expired — Discord will not close it again.",
+      remediation:
+        "Read the message to see the final results; only a running poll can be closed.",
+    };
+  }
+
   const message = error instanceof Error ? error.message : String(error);
   // scrub BEFORE slicing — see the same rule on `redactDeep`'s Error branch.
   const stack =
