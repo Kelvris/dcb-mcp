@@ -991,6 +991,22 @@ export async function editMessage(
         args.content !== undefined ||
         args.embeds !== undefined ||
         args.attachments !== undefined;
+
+      // Poll messages cannot be edited at all (Discord: "After creation, the
+      // poll message cannot be edited"). The one allowed mutation is closing
+      // the poll. Reject *any* body edit (including suppress_embeds) on a poll
+      // message before the ownership split, so a dry run reports the same
+      // verdict a real call would.
+      if (message.poll !== null && hasBodyEdits) {
+        return fail({
+          error: "invalid_input",
+          message: `Message ${args.message_id} carries a poll, and Discord does not allow editing a poll message.`,
+          remediation:
+            "Pass only close_poll to end it early; send a new message for any other change.",
+          details: { message_id: args.message_id },
+        });
+      }
+
       if (!own) {
         if (args.close_poll) {
           return fail({
@@ -1014,18 +1030,6 @@ export async function editMessage(
       }
 
       if (message.poll !== null) {
-        // "After creation, the poll message cannot be edited" (poll resource
-        // docs) — closing is the one mutation it accepts, and combining the
-        // two would let the edit land before the close fails.
-        if (hasBodyEdits) {
-          return fail({
-            error: "invalid_input",
-            message: `Message ${args.message_id} carries a poll, and Discord does not allow editing a poll message.`,
-            remediation:
-              "Pass only close_poll to end it early; send a new message for any other change.",
-            details: { message_id: args.message_id },
-          });
-        }
         if (args.close_poll) {
           const poll = message.poll;
           const ended =
@@ -2230,7 +2234,7 @@ export function registerMessageTools(server: McpServer, ctx: ToolContext): void 
     {
       title: "Manage reactions",
       description:
-        "Add or remove reactions, clear them, or read who reacted. `add` needs Add Reactions; `remove` of Warden's own reaction needs nothing extra, of someone else's Manage Messages; `remove_all` and `remove_emoji` need Manage Messages. `get_reaction_users` is a read: page up to 100 users with `after`. Emoji may be unicode (👍) or custom (`<a:name:id>` / `<name:id>`). dry_run applies to the mutating actions.",
+        "Add or remove reactions, clear them, or read who reacted. `add` needs Add Reactions and Read Message History; `remove` of Warden's own reaction needs nothing extra, of someone else's Manage Messages; `remove_all` and `remove_emoji` need Manage Messages. `get_reaction_users` is a read: page up to 100 users with `after`. Emoji may be unicode (👍) or custom (`<a:name:id>` / `<name:id>`). dry_run applies to the mutating actions.",
       inputSchema: z.object({
         action: z
           .enum(["add", "remove", "remove_all", "remove_emoji", "get_reaction_users"])
