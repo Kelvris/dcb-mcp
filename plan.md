@@ -765,8 +765,8 @@ implementation lands us ~59–63. Each tool schema carries a one-line descriptio
 >   above against real discord.js objects, at the narrowest seam (`channel.send`,
 >   `messages.fetch/pin/react`, `thread.edit/delete/join/leave`, `members.add/remove`,
 >   `rest.post/delete/get`). The fixture bot's bitfield deliberately lacks
->   `ManageMessages`/`ManageThreads`/`Create*Threads`/`SendMessagesInThreads`, so every
->   gated tool has an observable `missing_permission` *and* the test asserts the write
+>   `ManageMessages`/`ManageThreads`/`Create*Threads`/`SendMessagesInThreads`/`PinMessages`/`SendPolls`,
+>   so every gated tool has an observable `missing_permission` *and* the test asserts the write
 >   spy was never called; grants are made by replacing the cached role's bitfield, so
 >   the real permission arithmetic still runs. The registration canary is 25 tools and
 >   `manage_thread` is in the mutation-annotation set.
@@ -776,6 +776,22 @@ implementation lands us ~59–63. Each tool schema carries a one-line descriptio
 >   `dry_run` answered `would_perform` and posted nothing, an unknown channel id
 >   answered the structured `not_found`, and `delete_message` removed the message with
 >   the `warden:delete_message — …` audit header.
+> * **Reviewer re-review fixes** (commit d64f8c4): all original blockers resolved:
+>   - `delete_message` DM path now runs ownership probe/dry-run, claims no audit-log entry,
+>     narrows guild fall-through (explicit guild_id + not_ready → error; else DM path)
+>   - `manage_pins` permissions changed from `ManageMessages` → `PinMessages | ReadMessageHistory`
+>     (confirmed in discord.js 14.27 / discord-api-types: PinMessages bit 51, Message.pinnable = ReadMessageHistory | PinMessages)
+>   - `unpin_all` drains page by page (`fetchPins` returns `{hasMore, items}`; loop until empty, cap 250)
+>   - `edit_message`: `suppress_embeds` boolean toggle, `content: ""` clears text, `allowed_mentions` accepted on edit, body edits on poll messages rejected
+>   - `close_poll` validates poll state first, rejects body+close combo, maps `PollAlreadyExpired` → `invalid_input`
+>   - `bulk_delete_messages` rejects duplicate ids, trims ids before send
+>   - `crosspost_message` checks `message.crosspostable` (not crossposted, type Default, no poll, not a forward, viewable)
+>   - `manage_reactions add` adds `ReadMessageHistory` + validates emoji via `toEmojiRoute`
+>   - `manage_thread create`: forwards `appliedTags: args.applied_tags ?? []`
+>   - `remove_member` creator exception applies only to **private** threads (Discord's documented rule)
+>   - `leave` and `remove_member` now require active thread (archived gate; Discord rejects both on archived threads)
+>   - `mutate()` wraps `preflight`/`refinePermissions`/`validate` in `attempt()` so throws → structured `WardenError`s
+> * **Updated fixture bitfield**: now deliberately lacks `PinMessages` and `SendPolls` in addition to earlier flags, making all new permission checks observable.
 
 ---
 
