@@ -320,10 +320,17 @@ export async function attempt<T>(
  * Where discord.js *does* drop a reason that Discord would record (its
  * `MessageManager.delete` and `bulkDelete` take none), the call goes through
  * `client.rest` directly so the header still lands.
+ *
+ * The agent's `reason` is operator free text and the header is **transport**:
+ * it leaves the process, and Discord writes it into the guild audit log where
+ * every moderator with ViewAuditLog reads it. Plan §4's rule — a pasted token
+ * never leaves in any form — therefore applies here exactly as it does to a
+ * success payload, so the detail is scrubbed at this seam rather than at each
+ * call site: one choke point covers every mutation that annotates its entry.
  */
 export function auditReason(tool: string, reason?: string): string {
   const base = `warden:${tool}`;
-  const detail = reason?.trim();
+  const detail = scrubText(reason?.trim());
   return detail ? `${base} — ${detail}` : base;
 }
 
